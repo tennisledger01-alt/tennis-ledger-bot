@@ -1,0 +1,49 @@
+name: Tennis Ledger Bot
+
+# News-triggered: poll every ~20 min. It only posts when there's genuinely
+# new, noteworthy tennis news (guarded by a cooldown + daily cap in the script).
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch: {}
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    concurrency: tennis-bot          # never run two at once
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+
+      # Persist rotating token + post history + seen-headlines between runs.
+      - name: Restore state
+        uses: actions/cache@v4
+        with:
+          path: |
+            tokens.json
+            posted_history.json
+            seen_headlines.json
+          key: tennisledger-state-${{ github.run_id }}
+          restore-keys: tennisledger-state-
+
+      - name: Seed token store on first run
+        env:
+          X_REFRESH_TOKEN_SEED: ${{ secrets.X_REFRESH_TOKEN_SEED }}
+        run: |
+          if [ ! -f tokens.json ]; then
+            printf '{"access_token":"","refresh_token":"%s","expires_at":0}' "$X_REFRESH_TOKEN_SEED" > tokens.json
+          fi
+
+      - name: Check news and maybe post
+        env:
+          X_CLIENT_ID: ${{ secrets.X_CLIENT_ID }}
+          X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Optional tuning:
+          # MIN_MINUTES_BETWEEN_POSTS: "45"
+          # MAX_POSTS_PER_DAY: "8"
+          # TENNIS_NEWS_QUERY: "tennis ATP WTA Grand Slam"
+        run: python post_to_x.py

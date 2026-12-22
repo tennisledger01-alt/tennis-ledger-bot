@@ -1,0 +1,8 @@
+tokens.json
+.env
+posted_history.json
+seen_headlines.json
+__pycache__/
+venv/
+*.pyc
+*.log
