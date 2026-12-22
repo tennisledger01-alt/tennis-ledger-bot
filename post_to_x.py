@@ -23,6 +23,7 @@ import sys
 import time
 import hashlib
 import datetime as dt
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote_plus
 import ssl
@@ -54,6 +55,8 @@ SEEN_KEEP = 500
 # Guard rails (override via env)
 MIN_MINUTES_BETWEEN_POSTS = int(os.environ.get("MIN_MINUTES_BETWEEN_POSTS", "45"))
 MAX_POSTS_PER_DAY = int(os.environ.get("MAX_POSTS_PER_DAY", "8"))
+# Only consider headlines published within this many hours (0 disables the filter).
+MAX_NEWS_AGE_HOURS = float(os.environ.get("MAX_NEWS_AGE_HOURS", "6"))
 
 MAX_TWEET_CHARS = 280
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
@@ -135,6 +138,19 @@ def get_access_token() -> str:
 # --------------------------------------------------------------------------- #
 # News + state
 # --------------------------------------------------------------------------- #
+def _age_hours(pubdate: str):
+    """Hours since a headline's RSS pubDate, or None if unknown/unparseable."""
+    if not pubdate:
+        return None
+    try:
+        d = parsedate_to_datetime(pubdate)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return (dt.datetime.now(dt.timezone.utc) - d).total_seconds() / 3600.0
+    except Exception:
+        return None
+
+
 def fetch_headlines() -> list[dict]:
     url = ("https://news.google.com/rss/search?q=" + quote_plus(NEWS_QUERY)
            + "&hl=en-US&gl=US&ceid=US:en")
@@ -147,8 +163,9 @@ def fetch_headlines() -> list[dict]:
         title = (item.findtext("title") or "").strip()
         src_el = item.find("source")
         src = src_el.text.strip() if src_el is not None and src_el.text else ""
+        pub = (item.findtext("pubDate") or "").strip()
         if title:
-            items.append({"title": title, "source": src})
+            items.append({"title": title, "source": src, "age_hours": _age_hours(pub)})
         if len(items) >= NEWS_MAX_ITEMS:
             break
     return items
@@ -218,12 +235,20 @@ def main() -> int:
         log(f"Headline fetch failed ({e}); nothing to do.")
         return 0
 
-    new_items = [h for h in headlines if hid(h["title"]) not in seen]
+    # Freshness filter: only consider recent headlines (0 disables it).
+    if MAX_NEWS_AGE_HOURS > 0:
+        fresh = [h for h in headlines
+                 if h["age_hours"] is not None and h["age_hours"] <= MAX_NEWS_AGE_HOURS]
+    else:
+        fresh = headlines
+
+    new_items = [h for h in fresh if hid(h["title"]) not in seen]
     if not new_items:
-        log(f"No new headlines ({len(headlines)} seen before). Nothing to post.")
+        log(f"No new headlines within {MAX_NEWS_AGE_HOURS:.0f}h "
+            f"({len(headlines)} fetched, {len(fresh)} fresh, rest already seen). Nothing to post.")
         return 0
 
-    log(f"{len(new_items)} new headline(s) detected.")
+    log(f"{len(new_items)} new headline(s) within {MAX_NEWS_AGE_HOURS:.0f}h detected.")
 
     # Guard rails -- do NOT mark seen yet, so they're reconsidered when eligible.
     mins = minutes_since_last_post(history)
