@@ -45,7 +45,32 @@ TOKEN_URL = "https://api.x.com/2/oauth2/token"
 
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6")
 NEWS_QUERY = os.environ.get("TENNIS_NEWS_QUERY", "tennis ATP WTA Grand Slam")
-NEWS_MAX_ITEMS = int(os.environ.get("NEWS_MAX_ITEMS", "25"))
+NEWS_MAX_ITEMS = int(os.environ.get("NEWS_MAX_ITEMS", "20"))   # per feed
+
+# News sources. Each is (display_name, RSS/Atom URL). Google News is built from
+# NEWS_QUERY; the rest are direct outlet feeds. Add/remove freely -- a dead or
+# blocked feed is skipped automatically. You can also append extra feeds via the
+# TENNIS_EXTRA_FEEDS env var: "Name|url, Name2|url2".
+FEEDS = [
+    # Aggregators (broad, built from NEWS_QUERY)
+    ("Google News", "https://news.google.com/rss/search?q=" + quote_plus(NEWS_QUERY)
+     + "&hl=en-US&gl=US&ceid=US:en"),
+    ("Bing News", "https://www.bing.com/news/search?q=" + quote_plus(NEWS_QUERY)
+     + "&format=rss"),
+    # Major outlets
+    ("BBC Sport", "https://feeds.bbci.co.uk/sport/tennis/rss.xml"),
+    ("ESPN", "https://www.espn.com/espn/rss/tennis/news"),
+    ("The Guardian", "https://www.theguardian.com/sport/tennis/rss"),
+    # Tennis-specific sites
+    ("Tennis365", "https://www.tennis365.com/feed"),
+    ("Tennis Majors", "https://www.tennismajors.com/feed/"),
+    ("Tennishead", "https://tennishead.net/feed/"),
+    # Add more here or via TENNIS_EXTRA_FEEDS ("Name|url, Name2|url2").
+]
+for pair in os.environ.get("TENNIS_EXTRA_FEEDS", "").split(","):
+    if "|" in pair:
+        name, _, u = pair.partition("|")
+        FEEDS.append((name.strip(), u.strip()))
 
 HISTORY_FILE = Path(os.environ.get("HISTORY_FILE", "posted_history.json"))
 SEEN_FILE = Path(os.environ.get("SEEN_FILE", "seen_headlines.json"))
@@ -138,37 +163,80 @@ def get_access_token() -> str:
 # --------------------------------------------------------------------------- #
 # News + state
 # --------------------------------------------------------------------------- #
-def _age_hours(pubdate: str):
-    """Hours since a headline's RSS pubDate, or None if unknown/unparseable."""
-    if not pubdate:
+def _parse_dt(s: str):
+    """Parse an RSS (RFC822) or Atom (ISO8601) date string, or return None."""
+    if not s:
         return None
     try:
-        d = parsedate_to_datetime(pubdate)
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=dt.timezone.utc)
-        return (dt.datetime.now(dt.timezone.utc) - d).total_seconds() / 3600.0
+        return parsedate_to_datetime(s)
+    except Exception:
+        pass
+    try:
+        return dt.datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
     except Exception:
         return None
 
 
-def fetch_headlines() -> list[dict]:
-    url = ("https://news.google.com/rss/search?q=" + quote_plus(NEWS_QUERY)
-           + "&hl=en-US&gl=US&ceid=US:en")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (tennis-bot)"})
-    ctx = ssl.create_default_context(cafile=certifi.where())
-    with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
-        root = ET.fromstring(r.read())
-    items = []
-    for item in root.iter("item"):
-        title = (item.findtext("title") or "").strip()
-        src_el = item.find("source")
-        src = src_el.text.strip() if src_el is not None and src_el.text else ""
-        pub = (item.findtext("pubDate") or "").strip()
+def _age_hours(datestr: str):
+    """Hours since a headline's publish date, or None if unknown/unparseable."""
+    d = _parse_dt(datestr)
+    if d is None:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return (dt.datetime.now(dt.timezone.utc) - d).total_seconds() / 3600.0
+
+
+def _local(tag: str) -> str:
+    """Strip any XML namespace: '{http://...}entry' -> 'entry'."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _parse_feed(xml_bytes: bytes, feed_name: str) -> list[dict]:
+    """Parse one RSS or Atom feed into headline dicts."""
+    root = ET.fromstring(xml_bytes)
+    out = []
+    for node in root.iter():
+        if _local(node.tag) not in ("item", "entry"):   # RSS item / Atom entry
+            continue
+        title = date = source = None
+        for child in node:
+            ct = _local(child.tag)
+            if ct == "title" and child.text:
+                title = child.text.strip()
+            elif ct in ("pubDate", "published", "updated") and child.text and not date:
+                date = child.text.strip()
+            elif ct == "source" and child.text:        # Google News: original publisher
+                source = child.text.strip()
         if title:
-            items.append({"title": title, "source": src, "age_hours": _age_hours(pub)})
-        if len(items) >= NEWS_MAX_ITEMS:
+            out.append({"title": title, "source": source or feed_name,
+                        "age_hours": _age_hours(date)})
+        if len(out) >= NEWS_MAX_ITEMS:
             break
-    return items
+    return out
+
+
+def fetch_headlines() -> list[dict]:
+    """Pull headlines from every configured feed, merge, de-duplicate by title."""
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    merged, seen_titles = [], set()
+    for name, url in FEEDS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (tennis-bot)"})
+            with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+                items = _parse_feed(r.read(), name)
+        except Exception as e:
+            log(f"  feed skipped: {name} ({e})")
+            continue
+        added = 0
+        for it in items:
+            h = hid(it["title"])
+            if h not in seen_titles:
+                seen_titles.add(h)
+                merged.append(it)
+                added += 1
+        log(f"  {name}: {added} headline(s)")
+    return merged
 
 
 def hid(title: str) -> str:
@@ -207,7 +275,7 @@ def evaluate(new_items: list[dict], history: list[dict]) -> dict:
                                                  os.environ.get("ANTHROPIC_API_KEY", "")))
     recent = "\n".join(f"- {e['text']}" for e in history[-8:]) or "(none yet)"
     block = "\n".join(f"- {h['title']}" + (f"  [{h['source']}]" if h["source"] else "")
-                      for h in new_items)
+                      for h in new_items[:40])   # cap prompt size across many feeds
     user = (f"Today is {dt.date.today().isoformat()}.\n\n"
             f"NEW tennis headlines since the last check:\n{block}\n\n"
             f"Recent posts (do not repeat these):\n{recent}\n\n"
